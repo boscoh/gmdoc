@@ -34,7 +34,7 @@ If Drive complains that the API isn't enabled for the project, set
 gmdoc ls [name]                    # list recent docs
 gmdoc pull <doc-url|id> [out.md]   # download (default name: <title>.md)
 gmdoc pull notes.md                # re-pull an already-linked file
-gmdoc push notes.md                # upload edits (replaces the doc body)
+gmdoc push notes.md                # upload edits (only what changed)
 gmdoc new draft.md -t "My Doc"     # create a new doc from markdown
 gmdoc status [files...]            # in sync / local / remote / CONFLICT
 gmdoc account [email] [--login]    # list/check/switch Google accounts
@@ -70,10 +70,25 @@ gmdoc_account: me@gmail.com
 - `pull` refuses if the local file has unpushed edits.
 - `--force` skips both checks.
 
+## How push works
+
+`push` edits the doc in place, changing only the text and formatting you changed in the
+markdown. Comments, suggestions, colors, fonts, images and other things markdown can't
+express survive on everything you didn't touch.
+
+To work out what you changed, gmdoc has Drive convert both the doc's current markdown and
+your edited file into two throwaway docs, which it deletes straight away. It compares them,
+then applies the difference to the real doc with the Google Docs API.
+
+Some changes can't be made in place: adding, removing or reshaping a table, or adding
+images or other non-text elements. In that case push says so and **replaces the whole doc
+body**, as `push --replace` always does. Comments then become detached, and suggestions and
+formatting markdown can't express are lost.
+
 ## Caveats
 
-- A push **replaces the whole doc body**. Comments become detached, and suggestions and
-  some formatting (colors, complex tables, images) may be lost.
+- If you change a list item's nesting or list type, that list is rebuilt with Google Docs'
+  standard bullets, so its markdown may come back as `*` instead of `-`.
 - After a push the file is re-exported, so it matches Google's version of the markdown.
 - The `drive` scope is used so it can edit any doc you have access to.
 """
@@ -91,7 +106,10 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Annotated, NoReturn
 from urllib.parse import urlencode
@@ -100,6 +118,7 @@ from cyclopts import App, Parameter
 
 API = "https://www.googleapis.com/drive/v3"
 UPLOAD = "https://www.googleapis.com/upload/drive/v3"
+DOCS = "https://docs.googleapis.com/v1/documents"
 MD = "text/markdown"
 GDOC = "application/vnd.google-apps.document"
 FIELDS = "id,name,mimeType,modifiedTime"
@@ -117,7 +136,7 @@ FM_RE = re.compile(r"\A---\n(.*?)\n---\n?", re.S)
 
 class HttpError(Exception):
     def __init__(self, status: int, message: str):
-        super().__init__(f"Drive API error {status}: {message}")
+        super().__init__(f"Google API error {status}: {message}")
         self.status = status
 
 
@@ -213,6 +232,26 @@ class Drive:
             data=data,
             content_type=f"multipart/related; boundary={boundary}",
         )
+
+    def document(self, doc_id: str) -> dict:
+        """The doc's structure (Docs API)."""
+        return self.call_json("GET", f"{DOCS}/{doc_id}")
+
+    def batch(self, doc_id: str, requests: list[dict]) -> None:
+        """Apply Docs API edits atomically; raises HttpError if any is rejected."""
+        body = json.dumps({"requests": requests}).encode("utf-8")
+        self.call(
+            "POST", f"{DOCS}/{doc_id}:batchUpdate", data=body,
+            content_type="application/json", raise_errors=True,
+        )
+
+    def scratch(self, text: str) -> dict:
+        """Structure of the doc Drive would make from `text` (via a throwaway doc)."""
+        info = self.create({"name": "gmdoc scratch (safe to delete)", "mimeType": GDOC}, text)
+        try:
+            return self.document(info["id"])
+        finally:
+            self.call("DELETE", f"{API}/files/{info['id']}", params={"supportsAllDrives": "true"})
 
     def files(self, **params) -> list[dict]:
         return self.call_json("GET", f"{API}/files", params=params).get("files", [])
@@ -332,6 +371,346 @@ def write_synced(path: Path, drive: Drive, info: dict, body: str) -> None:
     path.write_text(render(fm, body), encoding="utf-8")
 
 
+# -------------------------------------------------------------- smart push
+#
+# A push edits the doc in place instead of replacing its body, so comments,
+# suggestions and formatting that markdown can't express survive on text you
+# didn't touch. It is a 3-way diff:
+#
+#   L  the live doc
+#   B  the doc Drive would build from the doc's current markdown export
+#   N  the doc Drive would build from your edited markdown
+#
+# B and N come from the same converter, so B->N is exactly what you changed.
+# Those changes are mapped onto L (which B matches except where markdown is
+# lossy) and sent as Docs API edits: text first, then styles and bullets.
+
+FILLER = "\ue0ff"  # 2nd UTF-16 unit of an astral char (Docs indexes UTF-16)
+INLINE = "\ue000"  # a non-text inline element: image, chip, rule, footnote ref
+TABLE = "\ue001"  # table structure (the indexes of the table, its rows and cells)
+BLOCK = 0xF0000  # tables of contents etc. become a run of one char from here, keyed by content
+LINE_RE = re.compile(r"[^\n]*\n|[^\n]+")
+TOKEN_RE = re.compile(r"\n|[^\S\n]+|\w+|.\ue0ff|.", re.S)
+PARA_FIELDS = ("namedStyleType", "alignment", "indentStart", "indentFirstLine", "indentEnd")
+ORDERED = {"DECIMAL", "ZERO_DECIMAL", "UPPER_ALPHA", "ALPHA", "UPPER_ROMAN", "ROMAN"}
+PRESETS = {
+    "ordered": "NUMBERED_DECIMAL_ALPHA_ROMAN",
+    "bullet": "BULLET_DISC_CIRCLE_SQUARE",
+    "checkbox": "BULLET_CHECKBOX",
+}
+
+
+class Unsupported(Exception):
+    """The change can't be made in place; replace the whole body instead."""
+
+
+@dataclass
+class Para:
+    start: int  # offsets into Flat.text (doc index - 1)
+    end: int
+    style: dict
+    bullet: dict | None
+
+
+@dataclass
+class Flat:
+    """A doc body as a string with one char per doc index, plus styles."""
+
+    text: str
+    styles: list  # textStyle per char, None for non-text
+    paras: dict[int, Para]  # keyed by the offset of the paragraph's newline
+    lists: dict
+
+    def bullet(self, p: Para) -> tuple | None:
+        """(kind, nesting level) of a list paragraph, else None."""
+        if not p.bullet:
+            return None
+        level = p.bullet.get("nestingLevel", 0)
+        try:
+            glyph = self.lists[p.bullet["listId"]]["listProperties"]["nestingLevels"][level]
+        except (KeyError, IndexError):
+            glyph = {}
+        if glyph.get("glyphType") in ORDERED:
+            return "ordered", level
+        return ("bullet" if "glyphSymbol" in glyph else "checkbox"), level
+
+
+def texts(obj) -> list[str]:
+    """All run text inside a structural element (to key it by content)."""
+    if isinstance(obj, dict):
+        if "textRun" in obj:
+            return [obj["textRun"]["content"]]
+        return [t for v in obj.values() for t in texts(v)]
+    if isinstance(obj, list):
+        return [t for v in obj for t in texts(v)]
+    return []
+
+
+def flatten(doc: dict) -> Flat:
+    chars: list[str] = []
+    styles: list = []
+    paras: dict[int, Para] = {}
+
+    def fill(upto: int, ch: str) -> None:
+        """Pad with `ch` up to doc index `upto` (structure with no text)."""
+        n = upto - 1 - len(chars)
+        if n < 0:
+            raise Unsupported("unexpected document layout")
+        chars.extend(ch * n)
+        styles.extend([None] * n)
+
+    def walk(content: list[dict]) -> None:
+        for el in content:
+            start, end = el.get("startIndex", 0), el["endIndex"]
+            if start == 0:  # the leading section break
+                continue
+            if len(chars) != start - 1:
+                raise Unsupported("unexpected document layout")
+            if "table" in el:  # cell text is diffed; table structure is TABLE chars
+                for row in el["table"]["tableRows"]:
+                    for cell in row["tableCells"]:
+                        fill(cell["content"][0]["startIndex"], TABLE)
+                        walk(cell["content"])
+                fill(end, TABLE)
+            elif "paragraph" in el:
+                p = el["paragraph"]
+                for pe in p["elements"]:
+                    n = pe["endIndex"] - pe["startIndex"]
+                    if run := pe.get("textRun"):
+                        units = [u for c in run["content"] for u in ((c, FILLER) if ord(c) > 0xFFFF else (c,))]
+                        if len(units) != n:
+                            raise Unsupported("unexpected text run length")
+                        chars.extend(units)
+                        styles.extend([run.get("textStyle", {})] * n)
+                    else:
+                        fill(pe["endIndex"], INLINE)
+                paras[end - 2] = Para(start - 1, end - 1, p.get("paragraphStyle", {}), p.get("bullet"))
+            else:  # table of contents, section break: opaque, keyed by content
+                key = hashlib.sha256("\0".join(texts(el)).encode()).digest()
+                fill(end, chr(BLOCK + int.from_bytes(key[:4]) % 0xFFFD))
+
+    walk(doc["body"]["content"])
+    text = "".join(chars)
+    if not text.endswith("\n"):
+        raise Unsupported("unexpected document layout")
+    return Flat(text, styles, paras, doc.get("lists", {}))
+
+
+def _ops(a: list[str], b: list[str]) -> list[tuple]:
+    """SequenceMatcher opcodes over tokens, converted to char offsets."""
+    ca, cb = [0], [0]
+    for t in a:
+        ca.append(ca[-1] + len(t))
+    for t in b:
+        cb.append(cb[-1] + len(t))
+    sm = SequenceMatcher(None, a, b, autojunk=False)
+    return [(t, ca[i1], ca[i2], cb[j1], cb[j2]) for t, i1, i2, j1, j2 in sm.get_opcodes()]
+
+
+def diff(a: str, b: str) -> list[tuple]:
+    """Char-offset opcodes a->b: by line, then by word inside changed lines.
+
+    Both end in the doc's final newline, which can't be deleted, so it is
+    always kept as equal.
+    """
+    out = []
+    for t, i1, i2, j1, j2 in _ops(LINE_RE.findall(a[:-1]), LINE_RE.findall(b[:-1])):
+        if t == "equal" or i1 == i2 or j1 == j2:
+            out.append((t, i1, i2, j1, j2))
+            continue
+        for t2, k1, k2, l1, l2 in _ops(TOKEN_RE.findall(a[i1:i2]), TOKEN_RE.findall(b[j1:j2])):
+            out.append((t2, i1 + k1, i1 + k2, j1 + l1, j1 + l2))
+    out.append(("equal", len(a) - 1, len(a), len(b) - 1, len(b)))
+    return out
+
+
+def mapper(ops: list[tuple], flip: bool = False):
+    """Map offsets a->b (b->a if flip) through the equal runs of `ops`.
+
+    at(p) maps a char; at(p, edge=True) maps the gap before char p, which also
+    works at the end of a run and at the ends of the text.
+    """
+    runs = [(j1, j2, i1) if flip else (i1, i2, j1) for t, i1, i2, j1, j2 in ops if t == "equal"]
+    starts = [r[0] for r in runs]
+    ends = (ops[-1][2], ops[-1][4])[::-1 if flip else 1]
+
+    def at(p: int, edge: bool = False) -> int | None:
+        k = bisect_right(starts, p) - 1
+        if k >= 0:
+            a1, a2, b1 = runs[k]
+            if p < a2 or (edge and p == a2):
+                return b1 + p - a1
+        if edge and p == 0:
+            return 0
+        if edge and p == ends[0]:
+            return ends[1]
+        return None
+
+    return at
+
+
+def text_requests(L: Flat, B: Flat, N: Flat, bn: list[tuple]) -> list[dict]:
+    """Insert/delete requests that turn L's text into N's."""
+    b2l = mapper(diff(B.text, L.text))
+    raw = [op[1:] for op in bn if op[0] != "equal"]
+    edits: list[tuple] = []
+    k = 0
+    while k < len(raw):
+        i1, i2, j1, j2 = raw[k]
+        k += 1
+        # An edit boundary inside text that differs between B and L (lossy
+        # markdown) has no place in L: widen the edit until it does.
+        while b2l(i1, True) is None:
+            if edits and i1 <= edits[-1][1]:
+                i1, _, j1, _ = edits.pop()
+            else:
+                i1, j1 = i1 - 1, j1 - 1
+        while b2l(i2, True) is None:
+            if k < len(raw) and i2 >= raw[k][0]:
+                _, i2, _, j2 = raw[k]
+                k += 1
+            else:
+                i2, j2 = i2 + 1, j2 + 1
+        if edits and i1 <= edits[-1][1]:
+            i1, _, j1, _ = edits.pop()
+        edits.append((i1, i2, j1, j2))
+
+    requests = []
+    for i1, i2, j1, j2 in reversed(edits):  # back to front keeps indexes valid
+        o1, o2 = b2l(i1, True), b2l(i2, True)
+        if o1 is None or o2 is None:  # can't happen: edits were widened to mappable gaps
+            raise Unsupported("internal diff error")
+        old, new = L.text[o1:o2], N.text[j1:j2]
+        if TABLE in old or max(old, default="") >= chr(BLOCK):
+            raise Unsupported("a table was removed or reshaped")
+        if INLINE in new or TABLE in new or max(new, default="") >= chr(BLOCK):
+            raise Unsupported("a table, image or other non-text element was added")
+        if o2 > o1:
+            requests.append({"deleteContentRange": {"range": {"startIndex": o1 + 1, "endIndex": o2 + 1}}})
+        if new:
+            requests.append({"insertText": {"location": {"index": o1 + 1}, "text": new.replace(FILLER, "")}})
+    return requests
+
+
+def text_style(style: dict) -> dict:
+    link = style.get("link")
+    if link and "url" not in link:  # links to headings/bookmarks of the scratch doc
+        style = {k: v for k, v in style.items() if k != "link"}
+    return style
+
+
+def para_style(style: dict, bullet: bool) -> dict:
+    """The paragraph properties markdown controls, minus explicit defaults."""
+    out = {}
+    for k in PARA_FIELDS[:2] if bullet else PARA_FIELDS:  # lists set their own indents
+        v = style.get(k)
+        if v is None or v == "START" or (isinstance(v, dict) and not v.get("magnitude")):
+            continue
+        out[k] = v
+    return out
+
+
+def style_requests(L: Flat, B: Flat, N: Flat, bn: list[tuple]) -> list[dict]:
+    """Style/bullet requests that make L look like N where B != N.
+
+    L's text already matches N's. Formatting you didn't change in the markdown
+    is left alone, so colors, fonts etc. that markdown can't express survive.
+    """
+    n2l, n2b = mapper(diff(N.text, L.text)), mapper(bn, flip=True)
+    styles, paras, unbullet, relist = [], [], [], set()
+
+    run: list = []  # [start, end, style] of L offsets
+    for q, ch in enumerate(N.text):
+        o, want = n2l(q), N.styles[q]
+        if o is None or want is None or L.styles[o] is None or ch == "\n":
+            continue
+        want, b = text_style(want), n2b(q)
+        if b is not None and B.styles[b] is not None and text_style(B.styles[b]) == want:
+            continue
+        if text_style(L.styles[o]) == want:
+            continue
+        if run and run[1] == o and run[2] == want:
+            run[1] = o + 1
+        else:
+            run = [o, o + 1, want]
+            styles.append(run)
+
+    for q, np in N.paras.items():
+        o, b = n2l(q), n2b(q)
+        op = L.paras.get(o) if o is not None else None
+        bp = B.paras.get(b) if b is not None else None
+        if op is None:
+            continue
+        rng = {"startIndex": op.start + 1, "endIndex": op.end + 1}
+        want = para_style(np.style, bool(np.bullet))
+        if (bp is None or para_style(bp.style, bool(np.bullet)) != want) and (
+            para_style(op.style, bool(np.bullet)) != want
+        ):
+            fields = PARA_FIELDS[:2] if np.bullet else PARA_FIELDS
+            paras.append({"updateParagraphStyle": {
+                "range": rng, "paragraphStyle": want, "fields": ",".join(fields)}})
+        kind = N.bullet(np)
+        if (bp is None or B.bullet(bp) != kind) and L.bullet(op) != kind:
+            if kind is None or not np.bullet:
+                unbullet.append({"deleteParagraphBullets": {"range": rng}})
+            else:
+                relist.add(np.bullet["listId"])
+
+    # Rebuild changed lists whole, so numbering stays continuous: clear their
+    # bullets, put one tab per nesting level in front of each item, then
+    # createParagraphBullets turns the tabs back into levels.
+    groups: list[list[Para]] = []
+    prev = None
+    for np in N.paras.values():
+        lid = np.bullet and np.bullet["listId"]
+        if lid in relist:
+            if lid != prev:
+                groups.append([])
+            groups[-1].append(np)
+        prev = lid
+    relists = []
+    for group in reversed(groups):
+        found = [L.paras.get(o) if (o := n2l(np.end - 1)) is not None else None for np in group]
+        ops = [op for op in found if op]
+        if len(ops) != len(group) or any(a.end != b.start for a, b in zip(ops, ops[1:])):
+            raise Unsupported("a list changed shape")
+        kinds = [N.bullet(np) or ("bullet", 0) for np in group]
+        rng = {"startIndex": ops[0].start + 1, "endIndex": ops[-1].end + 1}
+        relists.append({"deleteParagraphBullets": {"range": rng}})
+        tabs = 0
+        for (_, level), op in reversed(list(zip(kinds, ops))):
+            if level:
+                relists.append({"insertText": {"location": {"index": op.start + 1}, "text": "\t" * level}})
+                tabs += level
+        rng = {**rng, "endIndex": rng["endIndex"] + tabs}
+        preset = PRESETS[kinds[0][0]]
+        relists.append({"createParagraphBullets": {"range": rng, "bulletPreset": preset}})
+
+    text = [
+        {"updateTextStyle": {
+            "range": {"startIndex": a + 1, "endIndex": b + 1}, "textStyle": s, "fields": "*"}}
+        for a, b, s in styles
+    ]
+    return unbullet + paras + text + relists
+
+
+def smart_push(drive: Drive, doc_id: str, base: str, body: str) -> None:
+    """Edit the doc in place from markdown `base` (its current export) to `body`.
+
+    Raises Unsupported (or HttpError) if it can't; each batch is atomic, and a
+    body replace afterwards brings the doc to the same end state either way.
+    """
+    with ThreadPoolExecutor() as pool:  # each scratch doc takes a few seconds
+        jobs = [pool.submit(drive.document, doc_id), pool.submit(drive.scratch, base), pool.submit(drive.scratch, body)]
+        L, B, N = (flatten(j.result()) for j in jobs)
+    bn = diff(B.text, N.text)
+    if requests := text_requests(L, B, N, bn):
+        drive.batch(doc_id, requests)
+        L = flatten(drive.document(doc_id))
+    if requests := style_requests(L, B, N, bn):
+        drive.batch(doc_id, requests)
+
+
 # ------------------------------------------------------------------ helpers
 
 
@@ -446,9 +825,18 @@ def pull(
 
 @app.command
 def push(
-    file: Path, doc: str | None = None, *, account: Account = None, force: Force = False
+    file: Path,
+    doc: str | None = None,
+    *,
+    account: Account = None,
+    force: Force = False,
+    replace: Annotated[bool, Parameter(negative="")] = False,
 ) -> None:
-    """Replace a doc's content with a markdown file.
+    """Upload a markdown file's edits to its doc.
+
+    Only the parts you changed are edited, so comments and formatting elsewhere
+    survive. If that isn't possible (e.g. a table changed), the whole body is
+    replaced.
 
     Parameters
     ----------
@@ -460,6 +848,8 @@ def push(
         Google account (default: the file's gmdoc_account, else gcloud's active account).
     force
         Overwrite remote changes.
+    replace
+        Replace the whole doc body instead of editing in place.
     """
     fm, body = read(file)
     doc_id = doc_id_from(doc) if doc else fm.get("gmdoc_id")
@@ -472,25 +862,35 @@ def push(
 
     drive = connect(account or fm.get("gmdoc_account"))
     info = drive.meta(doc_id)
+    remote = drive.export(doc_id)
     if not force:
         if fm.get("gmdoc_id") != doc_id:
             die(
                 f"{file} was not pulled from this doc.",
-                "Pushing replaces the doc's whole body. Use --force to do it anyway.",
+                "Pushing overwrites the doc's content. Use --force to do it anyway.",
             )
         if fm.get("gmdoc_hash") == digest(body):
             print("no local changes; nothing to push")
             return
-        if digest(drive.export(doc_id)) != fm.get("gmdoc_hash"):
+        if digest(remote) != fm.get("gmdoc_hash"):
             die(
                 f"'{info['name']}' was edited in Google Docs since your last sync.",
                 "Save your edits elsewhere and pull, or use --force to overwrite.",
             )
 
-    info = drive.update(doc_id, body)
+    how = "replaced body of"
+    if not replace:
+        try:
+            smart_push(drive, doc_id, remote, body)
+            how = "edited"
+        except (Unsupported, HttpError) as e:
+            print(f"can't edit in place ({e}); replacing the whole body", file=sys.stderr)
+    if how != "edited":
+        drive.update(doc_id, body)
+    info = drive.meta(doc_id)
     # Re-export so the local file matches Google's normalized markdown.
     write_synced(file, drive, info, drive.export(doc_id))
-    print(f"pushed {file} -> '{info['name']}'")
+    print(f"pushed {file} -> {how} '{info['name']}'")
 
 
 @app.command

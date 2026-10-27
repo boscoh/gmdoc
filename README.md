@@ -1,39 +1,45 @@
 # gmdoc
 
-Pull and push Google Docs as Markdown, using the Drive API's built-in
-`text/markdown` conversion.
-
-`gmdoc` borrows your access token from `gcloud`, so you don't need a Google Cloud
-project, OAuth client, or config file. It talks to the Drive REST API with the
-standard library, so its only dependency is `cyclopts`.
+Pull and push Google Docs as Markdown. It borrows your `gcloud` access token,
+so you need no Google Cloud project, OAuth client, or config file.
 
 ## Install
+
+Log in to Google once:
 
 ```sh
 brew install --cask gcloud-cli
 gcloud auth login --enable-gdrive-access   # browser login, click Allow
-
-uv tool install gmdoc
-# or: pipx install gmdoc
 ```
 
-Running the script directly also works — `gmdoc.py` declares its own dependencies
-in a PEP 723 header, so `uv run gmdoc.py ...` (or `./gmdoc.py ...`) works anywhere,
-even if you copy just that one file.
+Then run `gmdoc` with `uvx`. It always fetches the latest release:
+
+```sh
+uvx gmdoc@latest ls
+```
+
+To install it instead:
+
+```sh
+uv tool install gmdoc
+```
+
+You can also copy `gmdoc.py` and run it with `uv run gmdoc.py ...`. It declares
+its own dependencies in a PEP 723 header.
 
 ## Usage
 
 ```sh
 gmdoc ls [name]                    # list recent docs
 gmdoc pull <doc-url|id> [out.md]   # download (default name: <title>.md)
-gmdoc pull notes.md                # re-pull an already-linked file
-gmdoc push notes.md                # upload edits (replaces the doc body)
-gmdoc new draft.md -t "My Doc"     # create a new doc from markdown
+gmdoc pull notes.md                # re-pull a linked file
+gmdoc push notes.md                # upload only what changed
+gmdoc new draft.md -t "My Doc"     # create a doc from markdown
 gmdoc status [files...]            # in sync / local / remote / CONFLICT
-gmdoc account [email] [--login]    # list/check/switch Google accounts
+gmdoc account [email] [--login]    # list or switch Google accounts
 ```
 
-Each pulled file gets front matter linking it to the doc:
+Each pulled file gets front matter that links it to its doc:
 
 ```yaml
 ---
@@ -47,35 +53,49 @@ gmdoc_account: me@gmail.com
 
 ## Multiple accounts
 
-- `gmdoc account` lists your gcloud accounts, marks the active one with `*`, and
-  checks that each can reach Drive.
-- `gmdoc account other@gmail.com` switches to that account, logging in first if
-  needed. Add `--login` to redo the login (fixes "no Drive access").
-- Each file remembers the account it was synced with (`gmdoc_account`), and
-  `pull`, `push` and `status` use that account whichever one is active.
-- New docs and `ls` use the active account. `--account/-a <email>` overrides it
-  on any command.
+- `gmdoc account` lists your gcloud accounts. It marks the active one with `*`
+  and checks that each can reach Drive.
+- `gmdoc account other@gmail.com` switches account. It logs in first if needed.
+  Add `--login` to log in again (fixes "no Drive access").
+- Each file remembers its account in `gmdoc_account`. `pull`, `push` and
+  `status` use that account.
+- `ls` and `new` use the active account. Add `--account/-a <email>` to any
+  command to override it.
 
 ## Safety checks
 
-- `push` refuses if the doc was edited in Google after your last sync. It detects
-  this by exporting the doc and comparing it to `gmdoc_hash`, the hash of the text
-  at last sync.
+- `push` refuses if the doc changed in Google after your last sync. It exports
+  the doc and compares it to `gmdoc_hash`.
 - `pull` refuses if the local file has unpushed edits.
 - `--force` skips both checks.
 
 ## Troubleshooting
 
-If Drive complains that the API isn't enabled for the project, set
-`GMDOC_QUOTA_PROJECT=<your-project-id>` (a project with the Drive API enabled).
+If Drive says the API isn't enabled for the project, set
+`GMDOC_QUOTA_PROJECT=<project-id>`. Use a project that has the Drive API enabled.
+
+## How push works
+
+`push` edits the doc in place. It changes only the text and formatting you
+changed. Comments, suggestions, colors, fonts, images and anything else
+markdown can't express stay on the parts you didn't touch.
+
+To find your changes, gmdoc has Drive convert the doc's current markdown and
+your edited file into two throwaway docs. It deletes them right away, compares
+them, and applies the difference with the Google Docs API. A push takes a few
+seconds longer than a plain upload.
+
+Some changes can't be made in place: adding, removing or reshaping a table, or
+adding images and other non-text elements. Then push says so and **replaces the
+whole doc body**, as `push --replace` does. Comments become detached, and
+suggestions and formatting that markdown can't express are lost.
 
 ## Caveats
 
-- A push **replaces the whole doc body**. Comments become detached, and
-  suggestions and some formatting (colors, complex tables, images) may be lost.
-- After a push the file is re-exported, so it matches Google's version of the
-  markdown.
-- The `drive` scope is used so it can edit any doc you have access to.
+- If you change a list item's nesting or type, Google rebuilds that list with its
+  standard bullets. The markdown may come back with `*` instead of `-`.
+- After a push, gmdoc re-exports the file so it matches Google's markdown.
+- gmdoc uses the `drive` scope so it can edit any doc you can access.
 
 ## License
 
