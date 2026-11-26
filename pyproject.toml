@@ -1,6 +1,6 @@
 [project]
 name = "gmdoc"
-version = "0.2.0"
+version = "0.3.0"
 description = "Pull/push Google Docs as Markdown via the Drive API"
 readme = "README.md"
 license = "MIT"

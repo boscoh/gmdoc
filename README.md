@@ -33,7 +33,7 @@ its own dependencies in a PEP 723 header.
 gmdoc ls [name]                    # list recent docs
 gmdoc pull <doc-url|id> [out.md]   # download (default name: <title>.md)
 gmdoc pull notes.md                # re-pull a linked file
-gmdoc push notes.md                # upload only what changed
+gmdoc push notes.md                # upload only what changed (sets pageless)
 gmdoc new draft.md -t "My Doc"     # create a doc from markdown
 gmdoc status [files...]            # in sync / local / remote / CONFLICT
 gmdoc account [email] [--login]    # list or switch Google accounts
@@ -89,6 +89,9 @@ Some changes can't be made in place: adding, removing or reshaping a table, or
 adding images and other non-text elements. Then push says so and **replaces the
 whole doc body**, as `push --replace` does. Comments become detached, and
 suggestions and formatting that markdown can't express are lost.
+
+Every push also sets the doc to pageless mode. Use `push --pages` to keep the
+doc paged, or `gmdoc pageless <doc>` to change the mode alone.
 
 ## Caveats
 

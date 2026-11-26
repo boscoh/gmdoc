@@ -245,6 +245,13 @@ class Drive:
             content_type="application/json", raise_errors=True,
         )
 
+    def pageless(self, doc_id: str, on: bool = True) -> None:
+        """Set the doc's page mode: PAGELESS, or PAGES when on=False."""
+        self.batch(doc_id, [{"updateDocumentStyle": {
+            "documentStyle": {"documentFormat": {
+                "documentMode": "PAGELESS" if on else "PAGES"}},
+            "fields": "documentFormat.documentMode"}}])
+
     def scratch(self, text: str) -> dict:
         """Structure of the doc Drive would make from `text` (via a throwaway doc)."""
         info = self.create({"name": "gmdoc scratch (safe to delete)", "mimeType": GDOC}, text)
@@ -770,6 +777,7 @@ def drive_ok(drive: Drive) -> str:
 
 Force = Annotated[bool, Parameter(name=["--force", "-f"], negative="")]
 Account = Annotated[str | None, Parameter(name=["--account", "-a"])]
+Pages = Annotated[bool, Parameter(name="--pages", negative="")]
 
 app = App(name="gmdoc", help="Pull/push Google Docs as Markdown.", version_flags=[])
 
@@ -831,6 +839,7 @@ def push(
     account: Account = None,
     force: Force = False,
     replace: Annotated[bool, Parameter(negative="")] = False,
+    pages: Pages = False,
 ) -> None:
     """Upload a markdown file's edits to its doc.
 
@@ -850,6 +859,8 @@ def push(
         Overwrite remote changes.
     replace
         Replace the whole doc body instead of editing in place.
+    pages
+        Keep the doc paged instead of setting it to pageless.
     """
     fm, body = read(file)
     doc_id = doc_id_from(doc) if doc else fm.get("gmdoc_id")
@@ -870,6 +881,7 @@ def push(
                 "Pushing overwrites the doc's content. Use --force to do it anyway.",
             )
         if fm.get("gmdoc_hash") == digest(body):
+            drive.pageless(doc_id, not pages)
             print("no local changes; nothing to push")
             return
         if digest(remote) != fm.get("gmdoc_hash"):
@@ -887,6 +899,7 @@ def push(
             print(f"can't edit in place ({e}); replacing the whole body", file=sys.stderr)
     if how != "edited":
         drive.update(doc_id, body)
+    drive.pageless(doc_id, not pages)
     info = drive.meta(doc_id)
     # Re-export so the local file matches Google's normalized markdown.
     write_synced(file, drive, info, drive.export(doc_id))
@@ -930,6 +943,32 @@ def new(
     info = drive.create(body_meta, body)
     write_synced(file, drive, info, drive.export(info["id"]))
     print(f"created '{info['name']}' https://docs.google.com/document/d/{info['id']}/edit")
+
+
+@app.command
+def pageless(target: str, *, account: Account = None, pages: Pages = False) -> None:
+    """Set a doc to pageless, or back to paged with --pages.
+
+    Parameters
+    ----------
+    target
+        Doc id, doc URL, or an already-linked .md file.
+    pages
+        Set the doc back to paged mode.
+    account
+        Google account (default: the file's gmdoc_account, else gcloud's active account).
+    """
+    if looks_like_file(target):
+        fm, _ = read(Path(target))
+        if "gmdoc_id" not in fm:
+            die(f"{target} has no gmdoc_id front matter.", "Pass a doc id or URL instead.")
+        doc_id = fm["gmdoc_id"]
+        account = account or fm.get("gmdoc_account")
+    else:
+        doc_id = doc_id_from(target)
+    drive = connect(account)
+    drive.pageless(doc_id, not pages)
+    print(f"{'paged' if pages else 'pageless'} {doc_id}")
 
 
 @app.command
