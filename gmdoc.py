@@ -941,6 +941,7 @@ def new(
         body_meta["parents"] = [doc_id_from(folder)]
     drive = connect(account)
     info = drive.create(body_meta, body)
+    drive.pageless(info["id"])
     write_synced(file, drive, info, drive.export(info["id"]))
     print(f"created '{info['name']}' https://docs.google.com/document/d/{info['id']}/edit")
 
