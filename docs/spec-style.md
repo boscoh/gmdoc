@@ -4,7 +4,7 @@
 
 Add a `gmdoc style` command. It applies clean table and spacing styles to a doc. It uses the Docs API `batchUpdate` call. gmdoc already has this call (`Drive.batch`).
 
-Google Docs gives imported markdown a plain look. Tables have black borders on all sides and an unmarked header. Paragraphs have tight spacing. The command fixes this in one step. A prototype script proved the approach. It ran 57 requests in one batch on a real doc.
+Google Docs gives imported markdown a plain look. Tables have black borders and no row shading. Paragraphs have tight spacing. The command fixes this in one step. A prototype script proved the approach. It ran 57 requests in one batch on a real doc.
 
 ## Goals
 
@@ -30,8 +30,8 @@ gmdoc style notes.md                 # style a linked file's doc
 gmdoc style <doc-url|id>             # style any doc
 gmdoc style notes.md --no-tables     # spacing only
 gmdoc style notes.md --no-spacing    # tables only
-gmdoc new draft.md --style           # create, then style
-gmdoc push notes.md --style          # push, then style
+gmdoc new draft.md --no-style        # create, skip styling
+gmdoc push notes.md --no-style       # push, skip styling
 ```
 
 ## Behavior
@@ -40,27 +40,27 @@ Read the doc with `Drive.document`. Build a list of requests. Send them with `Dr
 
 ### Spacing (default on)
 
-| Target                   | Setting                             |
-| ------------------------ | ----------------------------------- |
-| Body paragraphs          | Line spacing 125%, space below 6 pt |
-| Headings 1 and 2         | Space above 18 pt, space below 6 pt |
-| Heading 3                | Space above 12 pt, space below 6 pt |
-| List items               | Space below 3 pt                    |
-| Paragraphs inside tables | Line spacing 100%, space below 0 pt |
+| Target                   | Setting                                                 |
+| ------------------------ | ------------------------------------------------------- |
+| Body paragraphs          | Line spacing 150%, space below 12 pt                    |
+| Headings 1 to 6          | Line spacing 125%, space above 18 pt, space below 12 pt |
+| Headings 1 and 2         | Add a 0.75 pt bottom rule (`#d1d9e0`)                   |
+| List items               | Space below 3 pt; last item of a list 12 pt             |
+| Paragraphs inside tables | Line spacing 150%, space below 0 pt                     |
 
 Apply the body setting to the whole body first. Then apply the heading, list, and table settings. The later request wins.
 
 ### Tables (default on)
 
-The default table style matches the Bootstrap 4 `.table` class ([docs](https://getbootstrap.com/docs/4.0/content/tables/)). Bootstrap sizes are in px. Docs uses pt (1 px = 0.75 pt).
+The default table style matches GitHub's markdown CSS (`github-markdown-css`, light theme). GitHub sizes are in px. Docs uses pt (1 px = 0.75 pt).
 
 For each table:
 
-- Cell padding: 9 pt on all sides (Bootstrap 0.75 rem = 12 px).
-- Borders: a 0.75 pt solid line (RGB 0.87, 0.89, 0.90; Bootstrap `#dee2e6`) on the top edge of every cell. No left or right borders. No bottom border on the last row.
-- Header row: a 1.5 pt solid bottom border in the same color. No background. Bold text. Vertical alignment: bottom.
-- Body rows: no background. Vertical alignment: top.
-- The header's bottom edge is also the top edge of the first body row. Set both to 1.5 pt.
+- Cell padding: 4.5 pt top and bottom, 9.75 pt left and right (6 px, 13 px).
+- Borders: 0.75 pt solid line (`#d1d9e0`) on all four sides of every cell.
+- Header row: bold text and a white background. No header color.
+- Body rows: white background. Every second body row (2nd, 4th, ...) is light grey (`#f6f8fa`).
+- Vertical alignment: top.
 
 ### Options
 
@@ -85,7 +85,7 @@ The README says `push` edits in place. It keeps formatting on parts that the use
 - A push that adds, removes, or reshapes a table.
 - A push that replaces the whole body (`--replace`).
 
-In these cases, gmdoc should print a hint: "Run `gmdoc style` to restyle". With `--style`, it runs the styling after the push.
+In these cases, gmdoc should print a hint: "Run `gmdoc style` to restyle". Styling runs after the push by default. `--no-style` skips it, and then the hint shows.
 
 ## Edge cases
 
@@ -102,7 +102,7 @@ In these cases, gmdoc should print a hint: "Run `gmdoc style` to restyle". With 
 | 1. Pull `origin/main`                 | Local repo has `pageless`                   | none       |
 | 2. Add `style_requests`               | Pure function, tested with a saved doc JSON | 1          |
 | 3. Add the `style` command            | CLI works on a file, id, and URL            | 2          |
-| 4. Add `--style` to `new` and `push`  | Flag runs the styling after the call        | 3          |
+| 4. Add `--no-style` to `new`, `push`  | Styling runs by default; flag skips it      | 3          |
 | 5. Add the push hint                  | Message after table changes or `--replace`  | 3          |
 | 6. Update README and bump the version | Docs and 0.4.0                              | 3, 4, 5    |
 
@@ -119,4 +119,4 @@ In these cases, gmdoc should print a hint: "Run `gmdoc style` to restyle". With 
 
 - Should the style values be configurable? Options: a `--theme` flag or a config file. Start with fixed values.
 - Should the header row repeat on each page? The API supports `pinnedHeaderRowsCount`. Pageless docs do not need it.
-- Should `new` style by default? This changes current behavior. Start with the opt-in `--style` flag.
+- Decided: `new` and `push` style by default. Use `--no-style` to skip.

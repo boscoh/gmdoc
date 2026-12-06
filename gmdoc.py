@@ -773,9 +773,148 @@ def drive_ok(drive: Drive) -> str:
         return "no Drive access" if e.status in (401, 403) else f"error {e.status}"
 
 
+# -------------------------------------------------------------------- style
+
+# Look follows GitHub's markdown CSS (1 px = 0.75 pt, 1 em = 12 pt).
+GRID = {"red": 0.820, "green": 0.851, "blue": 0.878}  # #d1d9e0
+STRIPE = {"red": 0.965, "green": 0.973, "blue": 0.980}  # #f6f8fa
+WHITE = {"red": 1.0, "green": 1.0, "blue": 1.0}
+CELL_V, CELL_H = 4.5, 9.75  # pt (6 px, 13 px)
+THIN = 0.75  # pt (1 px)
+
+
+def _pt(n: float) -> dict:
+    return {"magnitude": n, "unit": "PT"}
+
+
+def _border(width: float) -> dict:
+    return {
+        "width": _pt(width),
+        "dashStyle": "SOLID",
+        "color": {"color": {"rgbColor": GRID}},
+    }
+
+
+def _para(start: int, end: int, style: dict) -> dict:
+    return {"updateParagraphStyle": {
+        "range": {"startIndex": start, "endIndex": end},
+        "paragraphStyle": style,
+        "fields": ",".join(style),
+    }}
+
+
+def _spacing(above: float | None, below: float, line: int | None = None) -> dict:
+    style: dict = {"spaceBelow": _pt(below)}
+    if above is not None:
+        style["spaceAbove"] = _pt(above)
+    if line is not None:
+        style["lineSpacing"] = line
+    return style
+
+
+def _rule(padding: float) -> dict:
+    """Underline under H1 and H2, like GitHub."""
+    return {"borderBottom": {**_border(THIN), "padding": _pt(padding)}}
+
+
+HEADING_SPACE = {
+    "HEADING_1": {**_spacing(18, 12, 125), **_rule(7)},
+    "HEADING_2": {**_spacing(18, 12, 125), **_rule(5.4)},
+    **{f"HEADING_{n}": _spacing(18, 12, 125) for n in (3, 4, 5, 6)},
+}
+
+
+def spacing_requests(doc: dict) -> list[dict]:
+    content = doc.get("body", {}).get("content", [])
+    reqs = [_para(1, content[-1]["endIndex"] - 1, _spacing(None, 12, 150))]
+
+    def paragraph(el: dict, in_table: bool, last_item: bool = False) -> None:
+        p = el["paragraph"]
+        span = (el["startIndex"], el["endIndex"])
+        name = p.get("paragraphStyle", {}).get("namedStyleType", "")
+        if in_table:
+            reqs.append(_para(*span, _spacing(None, 0, 150)))
+        elif name in HEADING_SPACE:
+            reqs.append(_para(*span, HEADING_SPACE[name]))
+        elif "bullet" in p:
+            # items sit 3 pt apart (li + li: 0.25 em); the list ends with a full gap
+            reqs.append(_para(*span, _spacing(None, 12 if last_item else 3)))
+
+    for i, el in enumerate(content):
+        if "paragraph" in el:
+            nxt = content[i + 1] if i + 1 < len(content) else {}
+            last = "bullet" not in nxt.get("paragraph", {})
+            paragraph(el, False, last)
+        elif "table" in el:
+            for row in el["table"]["tableRows"]:
+                for cell in row["tableCells"]:
+                    for sub in cell["content"]:
+                        if "paragraph" in sub:
+                            paragraph(sub, True)
+    return reqs
+
+
+def table_requests(table_el: dict) -> list[dict]:
+    table = table_el["table"]
+    at = {"index": table_el["startIndex"]}
+    rows = table["tableRows"]
+    ncols = table["columns"]
+    reqs = []
+    for r, row in enumerate(rows):
+        style = {
+            "paddingTop": _pt(CELL_V), "paddingBottom": _pt(CELL_V),
+            "paddingLeft": _pt(CELL_H), "paddingRight": _pt(CELL_H),
+            "borderTop": _border(THIN), "borderBottom": _border(THIN),
+            "borderLeft": _border(THIN), "borderRight": _border(THIN),
+            "backgroundColor": {"color": {"rgbColor": STRIPE if r and r % 2 == 0 else WHITE}},
+            "contentAlignment": "TOP",
+        }
+        reqs.append({"updateTableCellStyle": {
+            "tableRange": {
+                "tableCellLocation": {
+                    "tableStartLocation": at, "rowIndex": r, "columnIndex": 0},
+                "rowSpan": 1, "columnSpan": ncols,
+            },
+            "tableCellStyle": style,
+            "fields": ",".join(style),
+        }})
+        if r == 0:  # header: bold
+            for cell in row["tableCells"]:
+                start, end = cell["content"][0]["startIndex"], cell["content"][-1]["endIndex"]
+                if end - start > 1:
+                    reqs.append({"updateTextStyle": {
+                        "range": {"startIndex": start, "endIndex": end - 1},
+                        "textStyle": {"bold": True},
+                        "fields": "bold",
+                    }})
+    return reqs
+
+
+def doc_style_requests(doc: dict, tables: bool = True, spacing: bool = True) -> list[dict]:
+    """Docs API requests that style `doc`. Pure; never moves text."""
+    content = doc.get("body", {}).get("content", [])
+    if not content or content[-1]["endIndex"] <= 2:
+        return []
+    reqs = spacing_requests(doc) if spacing else []
+    if tables:
+        for el in content:
+            if "table" in el:
+                reqs += table_requests(el)
+    return reqs
+
+
+def apply_style(drive: Drive, doc_id: str, tables: bool = True, spacing: bool = True) -> int:
+    """Style a doc; returns the number of requests sent."""
+    reqs = doc_style_requests(drive.document(doc_id), tables, spacing)
+    for i in range(0, len(reqs), 500):
+        drive.batch(doc_id, reqs[i : i + 500])
+    return len(reqs)
+
+
 # ----------------------------------------------------------------- commands
 
 Force = Annotated[bool, Parameter(name=["--force", "-f"], negative="")]
+Style = Annotated[bool, Parameter(name="--style", negative="--no-style")]
 Account = Annotated[str | None, Parameter(name=["--account", "-a"])]
 Pages = Annotated[bool, Parameter(name="--pages", negative="")]
 
@@ -840,6 +979,7 @@ def push(
     force: Force = False,
     replace: Annotated[bool, Parameter(negative="")] = False,
     pages: Pages = False,
+    style: Style = True,
 ) -> None:
     """Upload a markdown file's edits to its doc.
 
@@ -861,6 +1001,8 @@ def push(
         Replace the whole doc body instead of editing in place.
     pages
         Keep the doc paged instead of setting it to pageless.
+    style
+        Apply the table and spacing styles (use --no-style to skip).
     """
     fm, body = read(file)
     doc_id = doc_id_from(doc) if doc else fm.get("gmdoc_id")
@@ -882,6 +1024,8 @@ def push(
             )
         if fm.get("gmdoc_hash") == digest(body):
             drive.pageless(doc_id, not pages)
+            if style:
+                apply_style(drive, doc_id)
             print("no local changes; nothing to push")
             return
         if digest(remote) != fm.get("gmdoc_hash"):
@@ -900,6 +1044,10 @@ def push(
     if how != "edited":
         drive.update(doc_id, body)
     drive.pageless(doc_id, not pages)
+    if style:
+        apply_style(drive, doc_id)
+    elif how != "edited":
+        print(f"hint: run `{PROG} style` to restyle", file=sys.stderr)
     info = drive.meta(doc_id)
     # Re-export so the local file matches Google's normalized markdown.
     write_synced(file, drive, info, drive.export(doc_id))
@@ -914,6 +1062,7 @@ def new(
     folder: str | None = None,
     account: Account = None,
     force: Force = False,
+    style: Style = True,
 ) -> None:
     """Create a new doc from a markdown file.
 
@@ -929,6 +1078,8 @@ def new(
         Google account that will own the doc (default: gcloud's active account).
     force
         Create even if the file is already linked to a doc.
+    style
+        Apply the table and spacing styles (use --no-style to skip).
     """
     fm, body = read(file)
     if fm.get("gmdoc_id") and not force:
@@ -942,6 +1093,8 @@ def new(
     drive = connect(account)
     info = drive.create(body_meta, body)
     drive.pageless(info["id"])
+    if style:
+        apply_style(drive, info["id"])
     write_synced(file, drive, info, drive.export(info["id"]))
     print(f"created '{info['name']}' https://docs.google.com/document/d/{info['id']}/edit")
 
@@ -970,6 +1123,41 @@ def pageless(target: str, *, account: Account = None, pages: Pages = False) -> N
     drive = connect(account)
     drive.pageless(doc_id, not pages)
     print(f"{'paged' if pages else 'pageless'} {doc_id}")
+
+
+@app.command
+def style(
+    target: str,
+    *,
+    tables: bool = True,
+    spacing: bool = True,
+    account: Account = None,
+) -> None:
+    """Apply clean table and spacing styles to a doc.
+
+    Tables follow the GitHub markdown look. Safe to run again.
+
+    Parameters
+    ----------
+    target
+        Doc id, doc URL, or an already-linked .md file.
+    tables
+        Style tables (use --no-tables to skip).
+    spacing
+        Style paragraph spacing (use --no-spacing to skip).
+    account
+        Google account (default: the file's gmdoc_account, else gcloud's active account).
+    """
+    if looks_like_file(target):
+        fm, _ = read(Path(target))
+        if "gmdoc_id" not in fm:
+            die(f"{target} has no gmdoc_id front matter.", "Pass a doc id or URL instead.")
+        doc_id = fm["gmdoc_id"]
+        account = account or fm.get("gmdoc_account")
+    else:
+        doc_id = doc_id_from(target)
+    n = apply_style(connect(account), doc_id, tables, spacing)
+    print(f"styled {doc_id} ({n} requests)" if n else f"nothing to style in {doc_id}")
 
 
 @app.command
